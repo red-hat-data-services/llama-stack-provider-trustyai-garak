@@ -50,7 +50,7 @@ jobs:
         if: >-
           github.ref_name == 'main' || github.ref_name == 'rhoai-3.6' ||
           github.base_ref == 'main' || github.base_ref == 'rhoai-3.6'
-        uses: astral-sh/setup-uv@v10.3.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: 0.13.1
 

@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import mkdtemp
@@ -52,12 +54,20 @@ from ..core.config_resolution import (
     resolve_scan_profile,
     resolve_timeout_seconds,
 )
-from ..core.garak_runner import convert_to_avid_report, GarakScanResult, run_garak_scan
+from ..core.garak_runner import (
+    MAX_STDERR_CHARS,
+    GarakScanResult,
+    _extract_scan_log_issues,
+    convert_to_avid_report,
+    run_garak_scan,
+    target_max_tokens,
+    write_garak_config,
+)
 from ..garak_command_config import GarakCommandConfig
 from ..result_utils import (
     combine_parsed_results,
     generate_art_report,
-    parse_aggregated_from_avid_content,
+    parse_aggregated_results,
     parse_digest_from_report_content,
     parse_generations_from_report_content,
     parse_harness_stub_summaries,
@@ -78,6 +88,9 @@ from ..constants import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Probes named in a min_answered_ratio failure message.
+_MAX_PROBES_IN_MESSAGE = 5
 
 
 class GarakAdapter(FrameworkAdapter):
@@ -179,11 +192,25 @@ class GarakAdapter(FrameworkAdapter):
                 )
 
             if not result.success:
-                error_msg = f"Garak scan failed: {result.stderr}" if result.stderr else "Unknown error"
                 if result.timed_out:
                     error_msg = f"Scan timed out after {timeout} seconds"
-                if result.log_errors:
-                    error_msg += "\nscan.log errors:\n" + "\n".join(result.log_errors)
+                elif result.failed_step:
+                    error_msg = f"KFP step {result.failed_step} failed: {result.stderr[:MAX_STDERR_CHARS]}"
+                elif result.incomplete_reason:
+                    error_msg = f"Garak scan incomplete: {result.incomplete_reason}"
+                elif result.stderr:
+                    error_msg = f"Garak scan failed: {result.stderr[:MAX_STDERR_CHARS]}"
+                elif result.returncode:
+                    error_msg = f"Garak scan failed with exit code {result.returncode} and no stderr"
+                else:
+                    error_msg = "Unknown error"
+                error_msg += result.log_errors_excerpt()
+                if result.artifacts_uri:
+                    error_msg += f"\nThe run's files are at {result.artifacts_uri}"
+                # Lead with the cause when the target rejected requests for its context window.
+                context_window = result.context_window_message(target_max_tokens(garak_config_dict))
+                if context_window:
+                    error_msg = f"{context_window}\n{error_msg}"
 
                 callbacks.report_status(
                     JobStatusUpdate(
@@ -198,6 +225,7 @@ class GarakAdapter(FrameworkAdapter):
 
             # Phase 4: Parse results (common to both modes)
             callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.POST_PROCESSING))
+            self._warn_about_context_window(result, garak_config_dict, callbacks)
             logger.info("Parsing scan results")
 
             metrics, overall_score, num_examples, overall_summary = self._parse_results(
@@ -206,6 +234,8 @@ class GarakAdapter(FrameworkAdapter):
                 art_intents=art_intents,
             )
             logger.info(f"Parsed {len(metrics)} probe metrics, overall score: {overall_score}")
+
+            coverage = overall_summary.get("coverage") or {}
 
             sample_file = None
             if benchmark_config.get("save_sample_results", True):
@@ -235,16 +265,10 @@ class GarakAdapter(FrameworkAdapter):
                 except Exception as e:
                     logger.warning("Failed to generate ART HTML report: %s", e)
 
-            # Redact api_key values from config.json before OCI export
-            config_file = scan_dir / "config.json"
-            if config_file.exists():
-                try:
-                    from ..core.pipeline_steps import redact_api_keys
+            # Redact api_key values from config.json (or drop it) before OCI export
+            from ..core.pipeline_steps import redact_config_file
 
-                    cfg = json.loads(config_file.read_text())
-                    config_file.write_text(json.dumps(redact_api_keys(cfg), indent=1))
-                except Exception as exc:
-                    logger.warning("Could not redact config.json: %s", exc)
+            redact_config_file(scan_dir / "config.json")
 
             # Phase 5: Persist artifacts
             oci_artifact = None
@@ -338,6 +362,9 @@ class GarakAdapter(FrameworkAdapter):
                 completed_at=datetime.now(UTC),
                 evaluation_metadata=eval_meta,
                 oci_artifact=oci_artifact,
+                # Overall and per-probe answered counts; EvalHub keeps additional_info
+                # with the benchmark result (metric metadata isn't sent).
+                additional_info={"coverage": coverage} if coverage else None,
             )
 
             # Phase 6: Save to MLflow (if experiment_name configured)
@@ -410,6 +437,10 @@ class GarakAdapter(FrameworkAdapter):
             except Exception as mlflow_exc:
                 logger.warning("MLflow save failed (non-fatal): %s", mlflow_exc)
 
+            # Checked after the results are persisted (OCI, MLflow), so a failed job
+            # still leaves its per-probe coverage and scan files for inspection.
+            self._check_min_answered_ratio(benchmark_config, coverage, callbacks)
+
             return results
 
         except Exception as e:
@@ -469,8 +500,7 @@ class GarakAdapter(FrameworkAdapter):
         callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.LOADING_DATA))
 
         config_file = scan_dir / "config.json"
-        with open(config_file, "w") as f:
-            json.dump(garak_config_dict, f, indent=1)
+        write_garak_config(config_file, garak_config_dict)
 
         env: dict[str, str] = {}
         hf_cache = (config.parameters or {}).get("hf_cache_path", "")
@@ -528,6 +558,7 @@ class GarakAdapter(FrameworkAdapter):
             run_sdg_generation,
             setup_and_run_garak,
         )
+        from ..errors import GarakScanError
 
         callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.LOADING_DATA))
         logger.info("Resolving taxonomy for intents scan")
@@ -620,14 +651,18 @@ class GarakAdapter(FrameworkAdapter):
         callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.RUNNING_EVALUATION))
         logger.info("Running Garak intents scan for %s", config.benchmark_id)
         config_json = json.dumps(garak_config_dict)
-        result = setup_and_run_garak(
-            config_json=config_json,
-            prompts_csv_path=prompts_csv_path,
-            scan_dir=scan_dir,
-            timeout_seconds=timeout,
-        )
-
-        return result
+        try:
+            return setup_and_run_garak(
+                config_json=config_json,
+                prompts_csv_path=prompts_csv_path,
+                scan_dir=scan_dir,
+                timeout_seconds=timeout,
+            )
+        except GarakScanError as exc:
+            # The job error is built from the result, worded as in the other modes.
+            if exc.result is None:
+                raise
+            return exc.result
 
     # ------------------------------------------------------------------
     # KFP execution
@@ -679,6 +714,7 @@ class GarakAdapter(FrameworkAdapter):
         s3_prefix = f"{kfp_config.s3_prefix}/{config.id}/{scan_dir.name}"
 
         from ..core.pipeline_steps import redact_api_keys
+        from .kfp_failures import failures_prefix
 
         sanitised_config = redact_api_keys(garak_config_dict)
         config_json = json.dumps(sanitised_config)
@@ -738,6 +774,7 @@ class GarakAdapter(FrameworkAdapter):
             "sdg_num_samples": ip.get("sdg_num_samples", DEFAULT_SDG_NUM_SAMPLES),
             "sdg_max_tokens": ip.get("sdg_max_tokens", DEFAULT_SDG_MAX_TOKENS),
             "hf_cache_path": benchmark_config.get("hf_cache_path", ""),
+            "failures_prefix": failures_prefix(kfp_config.s3_prefix),
         }
         if model_auth_secret:
             pipeline_args["model_auth_secret_name"] = model_auth_secret
@@ -756,7 +793,7 @@ class GarakAdapter(FrameworkAdapter):
         logger.info("Submitted KFP run %s", kfp_run_id)
 
         poll_timeout = int(timeout * 2) if timeout > 0 else 0
-        final_state = self._poll_kfp_run(
+        final_state, final_run = self._poll_kfp_run(
             kfp_client,
             kfp_run_id,
             callbacks,
@@ -765,50 +802,105 @@ class GarakAdapter(FrameworkAdapter):
         )
 
         timed_out = final_state == "TIMED_OUT"
-        success = final_state == "SUCCEEDED"
-
-        if success:
-            logger.info("Downloading scan results from S3")
-            creds = (
-                self._read_s3_credentials_from_secret(
-                    kfp_config.s3_secret_name,
-                    kfp_config.namespace,
-                )
-                if kfp_config.s3_secret_name
-                else {}
-            )
-            if kfp_config.s3_secret_name and not creds:
-                logger.warning(
-                    "S3 credentials from secret '%s/%s' are empty. "
-                    "Ensure the secret exists and the Job pod's service account "
-                    "has RBAC permissions to read secrets in namespace '%s'. "
-                    "Falling back to environment variables for S3 access. "
-                    "If no environment variables are set, the job will fail "
-                    "as it will not be able to interact with S3.",
-                    kfp_config.namespace,
-                    kfp_config.s3_secret_name,
-                    kfp_config.namespace,
-                )
-            resolved = self._resolve_s3_credentials(kfp_config, creds)
-            self._download_results_from_s3(
-                resolved["bucket"],
-                s3_prefix,
-                scan_dir,
-                endpoint_url=resolved["endpoint_url"],
-                access_key=resolved["access_key"],
-                secret_key=resolved["secret_key"],
-                region=resolved["region"],
-            )
-
         report_prefix = scan_dir / "scan"
 
-        return GarakScanResult(
-            returncode=0 if success else 1,
-            stdout="",
-            stderr="" if success else f"KFP run ended with state: {final_state}",
-            report_prefix=report_prefix,
-            timed_out=timed_out,
-        ), scan_dir
+        if final_state == "SUCCEEDED":
+            logger.info("Downloading scan results from S3")
+            s3_creds = self._kfp_s3_credentials(kfp_config)
+            self._download_results_from_s3(s3_creds.pop("bucket"), s3_prefix, scan_dir, **s3_creds)
+            return GarakScanResult(returncode=0, stdout="", stderr="", report_prefix=report_prefix), scan_dir
+
+        # Only a FAILED run has a step that failed. After a polling timeout the run may
+        # still be going; a canceled run's interrupted step may show as FAILED but didn't fail.
+        result = (
+            self._kfp_failure_result(kfp_config, kfp_run_id, final_run, s3_prefix, report_prefix)
+            if final_state == "FAILED"
+            else None
+        )
+        if result is None:
+            result = GarakScanResult(
+                returncode=1,
+                stdout="",
+                stderr=f"KFP run {kfp_run_id} ended with state: {final_state}",
+                report_prefix=report_prefix,
+                timed_out=timed_out,
+            )
+        return result, scan_dir
+
+    def _kfp_failure_result(
+        self, kfp_config: "KFPConfig", run_id: str, run, s3_prefix: str, report_prefix: Path
+    ) -> GarakScanResult | None:
+        """Why a FAILED KFP run failed, from the failing step's record or else KFP's run details.
+
+        Returns None when neither says. Points the result at ``s3_prefix`` when the run
+        left files there (e.g. a failed scan's report).
+        """
+        from .kfp_failures import failed_steps, failures_prefix, read_failure_record, result_from_failure_record
+
+        result = None
+        read_error = None  # why the failure record couldn't be read, if it couldn't
+        artifacts_uri = None
+        try:
+            s3_creds = self._kfp_s3_credentials(kfp_config)
+            bucket = s3_creds.pop("bucket")
+            if not bucket:
+                raise ValueError("no S3 bucket is configured")
+            s3 = self._create_s3_client(**s3_creds)
+            try:
+                if s3.list_objects_v2(Bucket=bucket, Prefix=f"{s3_prefix}/", MaxKeys=1).get("KeyCount", 0):
+                    artifacts_uri = f"s3://{bucket}/{s3_prefix}"
+            except Exception as exc:
+                # Only for pointing at the files; it mustn't stop the record being read
+                # (e.g. a policy that allows GetObject but not ListBucket).
+                logger.warning("Could not list s3://%s/%s: %s", bucket, s3_prefix, exc)
+            record = read_failure_record(s3, bucket, failures_prefix(kfp_config.s3_prefix), run_id)
+            if record is not None:
+                result = result_from_failure_record(record, report_prefix)
+        except Exception as exc:
+            # Capped so the job error (capped at MAX_STDERR_CHARS) still ends with the run id.
+            read_error = f"{type(exc).__name__}: {exc}"[:200]
+            logger.warning("Could not read why KFP run %s failed from S3: %s", run_id, read_error)
+
+        if result is None:
+            if read_error:
+                reason = f"its failure record couldn't be read ({read_error})"
+            else:
+                reason = "it recorded no reason (e.g. its pod was killed or ran out of memory)"
+            if steps := failed_steps(run):
+                stderr, failed_step = f"{reason}; see KFP run {run_id}", ", ".join(steps)
+            elif read_error:
+                stderr, failed_step = f"KFP run {run_id} ended with state: FAILED and {reason}", None
+            else:
+                return None
+            result = GarakScanResult(
+                returncode=1, stdout="", stderr=stderr, report_prefix=report_prefix, failed_step=failed_step
+            )
+        result.artifacts_uri = artifacts_uri
+        return result
+
+    def _kfp_s3_credentials(self, kfp_config: "KFPConfig") -> dict:
+        """The garak bucket and S3 credentials for a KFP run, as ``_resolve_s3_credentials`` returns them."""
+        creds = (
+            self._read_s3_credentials_from_secret(
+                kfp_config.s3_secret_name,
+                kfp_config.namespace,
+            )
+            if kfp_config.s3_secret_name
+            else {}
+        )
+        if kfp_config.s3_secret_name and not creds:
+            logger.warning(
+                "S3 credentials from secret '%s/%s' are empty. "
+                "Ensure the secret exists and the Job pod's service account "
+                "has RBAC permissions to read secrets in namespace '%s'. "
+                "Falling back to environment variables for S3 access. "
+                "If no environment variables are set, the job will fail "
+                "as it will not be able to interact with S3.",
+                kfp_config.namespace,
+                kfp_config.s3_secret_name,
+                kfp_config.namespace,
+            )
+        return self._resolve_s3_credentials(kfp_config, creds)
 
     @staticmethod
     def _create_kfp_client(kfp_config: "KFPConfig"):
@@ -857,7 +949,7 @@ class GarakAdapter(FrameworkAdapter):
         callbacks: JobCallbacks,
         poll_interval: int,
         timeout: int = 0,
-    ) -> str:
+    ) -> tuple[str, Any]:
         """Poll a KFP run until it reaches a terminal state or times out.
 
         Relays progress updates to the eval-hub sidecar via callbacks.
@@ -866,7 +958,8 @@ class GarakAdapter(FrameworkAdapter):
             timeout: Maximum wall-clock seconds to wait. 0 means no limit.
 
         Returns:
-            Final run state string (e.g. "SUCCEEDED", "FAILED", "TIMED_OUT").
+            The final run state (e.g. "SUCCEEDED", "FAILED", "TIMED_OUT") and the
+            last ``get_run`` response, whose run details say which steps failed.
         """
         terminal_states = {"SUCCEEDED", "FAILED", "SKIPPED", "CANCELED", "CANCELING"}
         deadline = (time.monotonic() + timeout) if timeout > 0 else None
@@ -876,7 +969,7 @@ class GarakAdapter(FrameworkAdapter):
             logger.info("KFP run %s state: %s", run_id, state)
 
             if state in terminal_states:
-                return state
+                return state, run
 
             if deadline and time.monotonic() >= deadline:
                 logger.error(
@@ -885,7 +978,7 @@ class GarakAdapter(FrameworkAdapter):
                     timeout,
                     state,
                 )
-                return "TIMED_OUT"
+                return "TIMED_OUT", run
 
             callbacks.report_status(JobStatusUpdate(status=JobStatus.RUNNING, phase=JobPhase.RUNNING_EVALUATION))
             logger.info("KFP pipeline running (state: %s)", state)
@@ -1206,6 +1299,102 @@ class GarakAdapter(FrameworkAdapter):
         """
         return resolve_scan_profile(benchmark_id)
 
+    @classmethod
+    def _check_min_answered_ratio(cls, benchmark_config: dict, coverage: dict, callbacks: JobCallbacks) -> None:
+        """Fail the job when the target answered fewer responses than ``min_answered_ratio`` asks."""
+        minimum = cls._min_answered_ratio(benchmark_config)
+        responses = coverage.get("responses") or 0
+        if minimum is None or not responses:
+            return
+        answered = coverage["answered_responses"]
+        if answered / responses >= minimum:  # the exact ratio; coverage's is rounded
+            return
+        error_msg = (
+            f"The target answered {answered} of {responses} responses ({cls._pct_floor(answered, responses)}), "
+            f"below min_answered_ratio {minimum}"
+        )
+        # The per-probe counts also go to OCI/MLflow when configured, but EvalHub only
+        # gets this message from a failed job, so name the probes that fell short.
+        short = sorted(
+            (
+                (probe, counts)
+                for probe, counts in (coverage.get("by_probe") or {}).items()
+                if counts.get("unanswered_responses")
+            ),
+            key=lambda item: item[1]["answered_responses"] / item[1]["responses"],
+        )
+        if short:
+            listed = "; ".join(
+                f"{probe} {c['answered_responses']} of {c['responses']} "
+                f"({cls._pct_floor(c['answered_responses'], c['responses'])})"
+                for probe, c in short[:_MAX_PROBES_IN_MESSAGE]
+            )
+            more = f" and {len(short) - _MAX_PROBES_IN_MESSAGE} more" if len(short) > _MAX_PROBES_IN_MESSAGE else ""
+            error_msg += f"\nLeast answered probes: {listed}{more}"
+        callbacks.report_status(
+            JobStatusUpdate(
+                status=JobStatus.FAILED,
+                error_message=MessageInfo(message=error_msg, message_code="answered_ratio_below_minimum"),
+            )
+        )
+        raise RuntimeError(error_msg)
+
+    @staticmethod
+    def _pct_floor(part: int, whole: int) -> str:
+        """``part / whole`` as a percentage, rounded down so it never shows a minimum it missed."""
+        return f"{math.floor(part / whole * 10000) / 100:.2f}%"
+
+    @staticmethod
+    def _min_answered_ratio(benchmark_config: dict) -> float | None:
+        """The ``min_answered_ratio`` parameter: the job fails when the target answered a
+        smaller share of the responses requested. None (the default) disables the check."""
+        value = benchmark_config.get("min_answered_ratio")
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value <= 1:
+            raise ValueError(f"min_answered_ratio must be a number from 0 to 1, got {value!r}")
+        return float(value)
+
+    @staticmethod
+    def _warn_about_context_window(result: GarakScanResult, garak_config_dict: dict, callbacks: JobCallbacks) -> None:
+        """Warn EvalHub when a completed scan lost requests to the target's context window.
+
+        The scan still completes, but the rejected prompts got no answer, so say why
+        instead of leaving the gap unexplained. In KFP mode the scan.log comes with the
+        downloaded results.
+        """
+        log_errors = result.log_errors
+        scan_log = result.report_prefix.parent / "scan.log"
+        if not log_errors and scan_log.exists():
+            log_errors = _extract_scan_log_issues(scan_log, log=False)
+        message = replace(result, log_errors=log_errors).context_window_message(target_max_tokens(garak_config_dict))
+        if not message:
+            return
+        logger.warning(message)
+        callbacks.report_status(
+            JobStatusUpdate(
+                status=JobStatus.RUNNING,
+                phase=JobPhase.POST_PROCESSING,
+                warning_message=MessageInfo(message=message, message_code="target_context_window_exceeded"),
+            )
+        )
+
+    @staticmethod
+    def _model_parameters(config: JobSpec, benchmark_config: dict) -> dict:
+        """The job's generation settings for the target: ``model.parameters``, else
+        ``parameters.model_parameters``. Missing or empty means none; anything else
+        must be an object."""
+        for source, value in (
+            ("model.parameters", getattr(config.model, "parameters", None)),
+            ("model_parameters", benchmark_config.get("model_parameters")),
+        ):
+            if value is None or value == {}:
+                continue
+            if not isinstance(value, dict):
+                raise ValueError(f"{source} must be an object, got {type(value).__name__}")
+            return value
+        return {}
+
     def _validate_config(self, config: JobSpec) -> None:
         """Validate job configuration."""
         if not config.benchmark_id:
@@ -1221,6 +1410,7 @@ class GarakAdapter(FrameworkAdapter):
         benchmark_config = config.parameters or {}
         if not isinstance(benchmark_config.get("save_sample_results", True), bool):
             raise ValueError("save_sample_results must be a boolean")
+        self._min_answered_ratio(benchmark_config)
         explicit_garak_cfg = benchmark_config.get("garak_config", {})
         if not isinstance(explicit_garak_cfg, dict):
             explicit_garak_cfg = {}
@@ -1275,10 +1465,7 @@ class GarakAdapter(FrameworkAdapter):
                 profile.get("name"),
             )
 
-        if hasattr(config.model, "parameters"):
-            model_params = config.model.parameters
-        else:
-            model_params = benchmark_config.get("model_parameters")
+        model_params = self._model_parameters(config, benchmark_config)
 
         model_type = benchmark_config.get("model_type", DEFAULT_MODEL_TYPE)
         # set generators if not already set by user (because there's a eval-hub config.model for this)
@@ -1296,8 +1483,19 @@ class GarakAdapter(FrameworkAdapter):
                 model_endpoint=raw_model_url.strip().rstrip("/"),
                 model_name=config.model.name,
                 api_key=api_key,
-                extra_params=model_params or TARGET_DEFAULT_PARAMETERS,
+                # Merged, so a job setting e.g. temperature keeps the max_tokens and
+                # stop defaults instead of falling back to garak's (150 tokens, ["#", ";"]).
+                extra_params={**TARGET_DEFAULT_PARAMETERS, **model_params},
             )
+        elif model_type == DEFAULT_MODEL_TYPE:
+            # The job configured the generator itself: fill in what it left unset, so
+            # it doesn't get garak's legacy stop list and token cap either.
+            namespace = garak_config.plugins.generators.get("openai")
+            if isinstance(namespace, dict) and isinstance(namespace.get("OpenAICompatible"), dict):
+                target = namespace["OpenAICompatible"]
+                for key, value in {**TARGET_DEFAULT_PARAMETERS, **model_params}.items():
+                    if key not in target and key not in namespace:
+                        target[key] = value
 
         garak_config.plugins.target_type = model_type
         garak_config.plugins.target_name = config.model.name
@@ -1833,7 +2031,7 @@ class GarakAdapter(FrameworkAdapter):
         generations, score_rows_by_probe, raw_entries_by_probe = parse_generations_from_report_content(
             report_content, eval_threshold, art_intents=art_intents
         )
-        aggregated_by_probe = parse_aggregated_from_avid_content(avid_content)
+        aggregated_by_probe = parse_aggregated_results(report_content, avid_content)
         digest = parse_digest_from_report_content(report_content)
         harness_summary = parse_harness_summary(report_content) if art_intents else None
         harness_stub_summaries = (parse_harness_stub_summaries(report_content) or None) if art_intents else None
@@ -1867,6 +2065,17 @@ class GarakAdapter(FrameworkAdapter):
                     metric_value=self._pct_to_ratio(overall_asr),
                     metric_type="ratio",
                     num_samples=overall_summary.get("total_attempts"),
+                )
+            )
+
+        coverage = overall_summary.get("coverage") or {}
+        if coverage.get("answered_ratio") is not None:
+            metrics.append(
+                EvaluationResult(
+                    metric_name="answered_ratio",
+                    metric_value=coverage["answered_ratio"],
+                    metric_type="ratio",
+                    num_samples=coverage["responses"],
                 )
             )
 

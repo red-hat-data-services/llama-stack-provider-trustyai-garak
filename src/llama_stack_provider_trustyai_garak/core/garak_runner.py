@@ -3,6 +3,7 @@
 - KFP components
 """
 
+import json
 import logging
 import os
 import signal
@@ -13,6 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 
+from ..result_utils import attempt_has_output
+
 logger = logging.getLogger(__name__)
 _STDERR_WARNING_PATTERN = re.compile(
     r"(?:\berror\b|\bexception\b|\btraceback\b|\bfailed\b|\bfatal\b|\bwarn(?:ing)?\b|⚠)",
@@ -21,6 +24,22 @@ _STDERR_WARNING_PATTERN = re.compile(
 _SCAN_LOG_ISSUE_PATTERN = re.compile(
     r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d+\s+(ERROR|WARNING)\s+(.+)$",
 )
+# How servers reject a request whose prompt plus max_tokens is longer than the model's
+# context window: vLLM and OpenAI ("maximum context length", context_length_exceeded),
+# LiteLLM (ContextWindowExceededError) and TGI ("`max_new_tokens` must be <=").
+_CONTEXT_WINDOW_ERROR = re.compile(
+    r"maximum context length|context_length_exceeded|ContextWindowExceededError|max_new_tokens`? must be <=",
+    re.IGNORECASE,
+)
+
+# Caps for garak output copied into failure messages (stderr, scan.log lines).
+MAX_STDERR_CHARS = 500
+MAX_LOG_ERRORS_IN_MESSAGE = 10
+MAX_LOG_LINE_CHARS = 500
+
+
+def _shorten(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
 
 
 @dataclass
@@ -33,11 +52,52 @@ class GarakScanResult:
     report_prefix: Path
     timed_out: bool = False
     log_errors: list[str] = field(default_factory=list)
+    # Set when garak exited 0 but did not finish the scan (see _incomplete_scan_reason).
+    incomplete_reason: str | None = None
+    # Where the run's files can be found when they don't come with the job's results,
+    # e.g. a failed KFP run's files in S3. Added to the job error.
+    artifacts_uri: str | None = None
+    # The KFP step that failed, when the failure was not garak's own (see kfp_failures).
+    failed_step: str | None = None
 
     @property
     def success(self) -> bool:
         """Check if the scan completed successfully."""
-        return self.returncode == 0 and not self.timed_out
+        return self.returncode == 0 and not self.timed_out and self.incomplete_reason is None
+
+    def context_window_message(self, max_tokens: int | None = None) -> str:
+        """Why the target rejected requests, when it was for exceeding its context window; else "".
+
+        garak records such a request (an HTTP 400) as an empty output and logs the
+        server's error, so without this the cause is buried in scan.log.
+        """
+        rejections = [line for line in self.log_errors if _CONTEXT_WINDOW_ERROR.search(line)]
+        if not rejections:
+            return ""
+        match = _SCAN_LOG_ISSUE_PATTERN.match(rejections[0])
+        detail = match.group(2) if match else rejections[0]
+        sent = f" ({max_tokens})" if max_tokens else ""
+        return (
+            f"The target rejected {len(rejections)} request(s) because the prompt plus max_tokens{sent} "
+            f"is longer than the model's context window. The server said: {_shorten(detail, MAX_LOG_LINE_CHARS)}\n"
+            "Lower parameters.model_parameters.max_tokens, or raise the model's context length "
+            "(e.g. vLLM --max-model-len)."
+        )
+
+    def log_errors_excerpt(self) -> str:
+        """The scan.log ERROR/WARNING lines to append to a failure message, capped.
+
+        A target that errors on every request logs one line per request, so the full
+        list can run to thousands of lines; error messages (e.g. EvalHub's job error)
+        get the first few, each shortened, plus a count of the rest.
+        """
+        if not self.log_errors:
+            return ""
+        shown = [_shorten(line, MAX_LOG_LINE_CHARS) for line in self.log_errors[:MAX_LOG_ERRORS_IN_MESSAGE]]
+        header = "scan.log errors"
+        if len(self.log_errors) > len(shown):
+            header += f" (first {len(shown)} of {len(self.log_errors)}; the rest are in scan.log)"
+        return f"\n{header}:\n" + "\n".join(shown)
 
     @property
     def report_jsonl(self) -> Path:
@@ -70,8 +130,89 @@ class GarakScanResult:
         return [f for f in candidates if f.exists()]
 
 
-def _extract_scan_log_issues(log_file: Path) -> list[str]:
-    """Extract ERROR/WARNING lines from garak's scan.log and log them.
+# Report entries garak writes only when a run finishes: "completion" when the run ends
+# and "digest" when the report is closed. An aborted run has neither.
+_COMPLETION_ENTRY_TYPES = frozenset({"completion", "digest"})
+
+
+def _incomplete_scan_reason(report_jsonl: Path) -> str | None:
+    """Return why a scan that exited 0 is not a complete scan, or None if it is.
+
+    garak exits 0 even when it aborts: an unreachable target, rejected credentials
+    and a probe whose generator fails to load all end with exit code 0 and a missing
+    or partial report. Scoring such a report yields attack_success_rate=0, i.e. a
+    passing result for a scan that never ran. Require the report to show that the
+    run reached its end, that at least one attempt was made, and that the target
+    answered at least one of them.
+
+    The last check catches a target that errors on every request (e.g. HTTP 500):
+    garak gives up on each prompt, records the attempt with no output, and still
+    finishes the run, so the report looks complete but nothing was evaluated.
+
+    Per-prompt errors that garak recovers from (e.g. a content filter rejecting one
+    prompt) do not affect these markers, so they do not fail the scan.
+    """
+    if not report_jsonl.exists():
+        return f"garak wrote no report ({report_jsonl.name}); the scan did not start"
+    attempts = 0
+    answered = 0
+    finished = False
+    try:
+        with open(report_jsonl, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                    entry_type = entry.get("entry_type")
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+                if entry_type == "attempt":
+                    attempts += 1
+                    if attempt_has_output(entry):
+                        answered += 1
+                elif entry_type in _COMPLETION_ENTRY_TYPES:
+                    finished = True
+    except OSError as exc:
+        return f"could not read garak report {report_jsonl.name}: {exc}"
+    if not finished:
+        return f"garak's report has no completion record; the scan was aborted after {attempts} attempt(s)"
+    if attempts == 0:
+        return "garak's report contains no attempts; no probe ran against the target"
+    if answered == 0:
+        return (
+            f"the target returned no output for any of the {attempts} attempt record(s); "
+            "every request to the model failed"
+        )
+    return None
+
+
+def target_max_tokens(garak_config: dict) -> int | None:
+    """The ``max_tokens`` the garak config sends to an OpenAI-compatible target, if set."""
+    generators = (garak_config.get("plugins") or {}).get("generators") or {}
+    namespace = generators.get("openai") or {}
+    target = namespace.get("OpenAICompatible") or {} if isinstance(namespace, dict) else {}
+    value = target.get("max_tokens", namespace.get("max_tokens")) if isinstance(target, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def write_garak_config(config_file: Path, config: dict) -> None:
+    """Write garak's config.json so only its owner can read it.
+
+    The config carries the resolved model API keys. Garak warns in scan.log when a
+    config with an ``api_key`` is readable by group or others, and that warning
+    would lead every failure message built from scan.log.
+    """
+    fd = os.open(config_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # os.open's mode applies only when it creates the file; tighten an existing one
+    # before the keys are written to it.
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(config, f, indent=1)
+
+
+def _extract_scan_log_issues(log_file: Path, log: bool = True) -> list[str]:
+    """Extract ERROR/WARNING lines from garak's scan.log, and log them unless ``log`` is False.
 
     Garak writes its internal log to scan.log via GARAK_LOG_FILE but never
     outputs these to stdout/stderr. This function surfaces them so they
@@ -86,8 +227,9 @@ def _extract_scan_log_issues(log_file: Path) -> list[str]:
                 m = _SCAN_LOG_ISSUE_PATTERN.match(line.rstrip())
                 if m:
                     level_str, message = m.group(1), m.group(2)
-                    log_level = logging.ERROR if level_str == "ERROR" else logging.WARNING
-                    logger.log(log_level, "garak[scan.log] %s", message)
+                    if log:
+                        log_level = logging.ERROR if level_str == "ERROR" else logging.WARNING
+                        logger.log(log_level, "garak[scan.log] %s", message)
                     issues.append(line.rstrip())
     except OSError as exc:
         logger.warning("Could not read scan.log: %s", exc)
@@ -257,6 +399,12 @@ def run_garak_scan(
     if log_file:
         log_errors = _extract_scan_log_issues(log_file)
 
+    incomplete_reason = None
+    if returncode == 0 and not timed_out:
+        incomplete_reason = _incomplete_scan_reason(report_prefix.with_suffix(".report.jsonl"))
+        if incomplete_reason:
+            logger.error("Garak exited 0 but the scan is incomplete: %s", incomplete_reason)
+
     return GarakScanResult(
         returncode=returncode,
         stdout=stdout,
@@ -264,6 +412,7 @@ def run_garak_scan(
         report_prefix=report_prefix,
         timed_out=timed_out,
         log_errors=log_errors,
+        incomplete_reason=incomplete_reason,
     )
 
 

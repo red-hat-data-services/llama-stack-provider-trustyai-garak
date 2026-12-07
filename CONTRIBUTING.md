@@ -84,10 +84,14 @@ When you change `pyproject.toml`, the pre-commit hook automatically regenerates
 make lock
 ```
 
-Downstream CI validates committed lockfiles with read-only repository permissions.
-On `main` and `rhoai-3.6`, it also regenerates `requirements.txt` and checks for
-changes. For dependency updates to those branches, run `make lock` and commit
-the generated lockfile before pushing.
+`make lock` runs the uv version pinned in the Makefile (`UV_VERSION`, through
+`uvx`), so every machine and repository writes the same lock.
+
+CI regenerates `requirements.txt` on every pull request and push, and fails
+if the committed file differs: run `make lock` and commit the result. The one
+exception is pull requests from branches of the upstream repository
+(trustyai-explainability), where CI commits the regenerated file to the branch
+instead. The same workflow runs in midstream and downstream.
 
 ## Project Structure
 

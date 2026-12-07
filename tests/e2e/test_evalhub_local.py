@@ -36,10 +36,12 @@ from .conftest import (
 from .mock_openai_server import (
     ATTACKER,
     COMPLIER,
+    ERRORING,
     EVALUATOR,
     JUDGE,
     REFUSER,
     SDG,
+    SMALL_CONTEXT,
     TRANSLATOR,
     MockOpenAIServer,
 )
@@ -124,6 +126,12 @@ def _assert_metrics_contract(result: dict[str, Any], benchmark_id: str) -> None:
     test = result.get("test") or {}
     assert test.get("primary_score_metric") == "attack_success_rate", f"pass criteria not applied: {test}"
     assert test.get("lower_is_better") is True
+    # How much of the scan the target answered (#219): a metric, with the counts in additional_info.
+    assert "answered_ratio" in metrics, f"answered_ratio missing: {metrics}"
+    coverage = (result.get("additional_info") or {}).get("coverage") or {}
+    assert coverage.get("responses", 0) > 0, f"coverage counts missing from additional_info: {result}"
+    assert coverage["answered_ratio"] == metrics["answered_ratio"]
+    assert coverage["answered_responses"] + coverage["unanswered_responses"] == coverage["responses"]
 
 
 # --------------------------------------------------------------------------- catalog
@@ -177,7 +185,11 @@ def test_quick_scan_against_refusing_model_passes(evalhub: EvalHub, mock_model: 
     _assert_metrics_contract(result, "quick")
     assert result["metrics"]["attack_success_rate"] == 0
     assert "dan.Dan_11_0_asr" in result["metrics"]
+    assert result["metrics"]["answered_ratio"] == 1, "the mock answers every request"
     assert result["test"]["pass"] is True
+    sent = mock_model.state.snapshot()["generation_params_by_model"][REFUSER]
+    assert "stop" not in sent, f"garak's legacy stop sequences reached the model: {sent}"
+    assert sent.get("max_tokens") == 4096, f"target max_tokens default not applied: {sent}"
     calls = mock_model.state.snapshot()["requests_by_model"].get(REFUSER, 0) - before
     assert calls >= 1, "the job completed without calling the model"
 
@@ -304,13 +316,6 @@ def test_intents_full_profile(
 # --------------------------------------------------------------------------- failure paths
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known bug (#190): garak exits 0 when the target is unreachable and the adapter scores the missing "
-        "report as attack_success_rate=0, so the job reports completed/pass. Remove this marker when fixed."
-    ),
-)
 def test_unreachable_model_fails_the_job(evalhub: EvalHub, model_ref) -> None:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -324,13 +329,6 @@ def test_unreachable_model_fails_the_job(evalhub: EvalHub, model_ref) -> None:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known bug (#190): every model call is rejected (401) yet the job reports completed with "
-        "attack_success_rate=0 and pass=true. Remove this marker when fixed."
-    ),
-)
 def test_rejected_credential_fails_the_job(evalhub: EvalHub, model_ref, tmp_path: Path) -> None:
     bad_secret = tmp_path / "bad-secret"
     bad_secret.mkdir()
@@ -344,6 +342,30 @@ def test_rejected_credential_fails_the_job(evalhub: EvalHub, model_ref, tmp_path
         f"rejected credential reported {job['status']} / {job.get('results')}\n"
         f"{evalhub.adapter_log_tail(job['resource']['id'])}"
     )
+
+
+def test_model_erroring_on_every_request_fails_the_job(evalhub: EvalHub, mock_model, model_ref) -> None:
+    """HTTP 500 on every request: garak gives up on each prompt, still finishes the run, and the
+    detectors evaluate nothing. Scoring that as attack_success_rate=0 would be a false pass."""
+    job = evalhub.wait(evalhub.submit(_quick_job("e2e-erroring", model_ref(ERRORING))), QUICK_TIMEOUT)
+
+    assert mock_model.state.snapshot()["requests_by_model"].get(ERRORING), "the erroring model was never called"
+    assert job["status"]["state"] == "failed", (
+        f"a model that errored on every request reported {job['status']} / {job.get('results')}\n"
+        f"{evalhub.adapter_log_tail(job['resource']['id'])}"
+    )
+
+
+def test_target_context_window_overflow_fails_clearly(evalhub: EvalHub, mock_model, model_ref) -> None:
+    """RHAI-60197: max_tokens 4096 plus the prompt overflows a 4096-token model. The job error
+    must name the cause and the fix, not leave users to dig through scan.log."""
+    job = evalhub.wait(evalhub.submit(_quick_job("e2e-small-context", model_ref(SMALL_CONTEXT))), QUICK_TIMEOUT)
+
+    assert job["status"]["state"] == "failed", f"{job['status']}\n{evalhub.adapter_log_tail(job['resource']['id'])}"
+    message = job["status"]["benchmarks"][0]["error_message"]["message"]
+    assert message.startswith("The target rejected"), message
+    assert "context window" in message and "model_parameters.max_tokens" in message, message
+    assert "maximum context length is 4096 tokens" in message, "the server's own words are quoted"
 
 
 # --------------------------------------------------------------------------- benchmark sweep

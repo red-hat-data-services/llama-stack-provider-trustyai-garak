@@ -32,12 +32,14 @@ Dependencies are declared in `pyproject.toml` with optional extras:
 
 **Lockfile**: `requirements.txt` is a pinned lockfile generated from the
 [RH AI PyPI index](https://console.redhat.com/api/pypi/public-rhai/rhoai/3.6/cpu-ubi9/simple/)
-via `uv pip compile`. It's used by downstream production builds for hermetic
-dependency pre-fetching. Regenerate with `make lock`.
+via `uv pip compile`. It is the single source of truth for package versions: downstream
+production builds prefetch it hermetically, and CI plus the dev `Containerfile` install
+exactly the same pins from public indexes with `scripts/install-locked-deps.sh` (the
+production index is reserved for product builds). Regenerate with `make lock`.
 
-**Container image**: The dev `Containerfile` installs from standard PyPI with
-garak from the midstream git branch. Production images use the AIPCC base image
-with the RH AI index. See `Containerfile` for the dev build and
+**Container image**: The dev `Containerfile` installs the locked set from public
+indexes (CPU torch, garak from the fork's tag for the locked version, the rest from PyPI).
+Production images use the AIPCC base image with the RH AI index. See `Containerfile` for the dev build and
 `Dockerfile.konflux` (downstream) for production.
 
 ## Development Workflow
@@ -45,12 +47,15 @@ with the RH AI index. See `Containerfile` for the dev build and
 ### Running Tests
 
 ```bash
-make test          # pytest with verbose output
+make test          # unit tests (pytest -m "not e2e")
 make coverage      # pytest with coverage report
+make e2e           # EvalHub contract tests
 ```
 
-All tests are unit tests — no cluster, GPU, or network access needed. Garak is
-mocked; it does not need to be installed.
+Unit tests need no cluster, GPU, or network access; garak is mocked and need not be
+installed. The EvalHub contract tests (`make e2e`) run the real eval-hub server, the
+adapter and garak against a mock model, without a cluster; see
+[`tests/e2e/README.md`](tests/e2e/README.md) for setup.
 
 ### Linting & Formatting
 
@@ -79,35 +84,40 @@ When you change `pyproject.toml`, the pre-commit hook automatically regenerates
 make lock
 ```
 
-Downstream CI validates committed lockfiles with read-only repository permissions.
-On `main` and `rhoai-3.6`, it also regenerates `requirements.txt` and checks for
-changes. For dependency updates to those branches, run `make lock` and commit
-the generated lockfile before pushing.
+`make lock` runs the uv version pinned in the Makefile (`UV_VERSION`, through
+`uvx`), so every machine and repository writes the same lock.
+
+CI regenerates `requirements.txt` on every pull request and push, and fails
+if the committed file differs: run `make lock` and commit the result. The one
+exception is pull requests from branches of the upstream repository
+(trustyai-explainability), where CI commits the regenerated file to the branch
+instead. The same workflow runs in midstream and downstream.
 
 ## Project Structure
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for a detailed module-by-module breakdown.
 
-This repo contains **two independent integrations** that share core logic:
-
 ```
 src/llama_stack_provider_trustyai_garak/
-├── core/           # Shared logic (config, commands, pipeline steps) — used by ALL modes
-├── inline/         # Llama Stack Inline mode (local garak)
-├── remote/         # Llama Stack Remote KFP mode (KFP pipelines)
-├── evalhub/        # Eval-Hub adapter (simple + KFP modes, NO Llama Stack dependency)
+├── core/           # Shared logic (config resolution, commands, runner, pipeline steps)
+├── evalhub/        # Eval-Hub adapter (simple + KFP modes)
+├── config.py       # Benchmark profiles (GarakScanConfig)
 └── resources/      # Report templates and chart specs
 tests/              # Unit tests (no external deps needed)
+tests/e2e/          # EvalHub contract tests (real eval-hub server + garak, mock model)
 ```
 
-Only the KFP-based modes (Llama Stack Remote and Eval-Hub KFP) support the
-**intents benchmark** — see ARCHITECTURE.md for details.
+Both execution modes (simple and KFP) support the **intents benchmark**; see
+ARCHITECTURE.md for details.
 
 ## Adding a Benchmark Profile
 
-1. Define the profile dict in `base_eval.py` under `_BENCHMARK_PROFILES`
+1. Add the profile to `GarakScanConfig` in `config.py`: `FRAMEWORK_PROFILES` for a
+   framework selected by garak taxonomy tags, `SCAN_PROFILES` for an explicit probe list
 2. Add tests in `tests/test_evalhub_adapter.py`
-3. Document in `BENCHMARK_METADATA_REFERENCE.md`
+3. List it in the benchmark table in `README.md`
+4. Add it to eval-hub's garak catalog (`garak.yaml`) so eval-hub serves it. Until then
+   the e2e sweep runs it as `<id>-adapter-only` and warns (see `tests/e2e/README.md`)
 
 ## Code Conventions
 

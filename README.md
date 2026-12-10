@@ -6,7 +6,7 @@ Automated vulnerability scanning and red teaming for Large Language Models using
 
 - 🔍 **Vulnerability Assessment**: Red-team LLMs for prompt injection, jailbreaks, toxicity, bias and other vulnerabilities
 - 📋 **Compliance**: OWASP LLM Top 10, AVID taxonomy benchmarks
-- 🎯 **Intents-based Testing**: Policy taxonomy + SDG + TAPIntent for targeted risk assessment (KFP mode)
+- 🎯 **Intents-based Testing**: Policy taxonomy + SDG + TAPIntent for targeted risk assessment (simple and KFP modes)
 - ☁️ **Cloud-Native**: Runs on OpenShift AI / Kubernetes as eval-hub jobs
 - 📊 **Detailed Reports**: JSONL, HTML, and AVID-format reports with MLflow integration
 
@@ -14,8 +14,14 @@ Automated vulnerability scanning and red teaming for Large Language Models using
 
 | Mode | How Garak Runs | Intents Support | Use Case |
 |------|---------------|-----------------|----------|
-| **Simple** | Directly in the eval-hub K8s Job pod | No | Standard scans |
-| **KFP** | K8s Job submits to Kubeflow Pipelines, polls status | Yes | Intents/SDG workflows |
+| **Simple** | Directly in the eval-hub K8s Job pod | Yes | Standard and intents scans, no extra infrastructure |
+| **KFP** | K8s Job submits to Kubeflow Pipelines, polls status | Yes | Running garak and SDG on Data Science Pipelines, with artifacts in S3 |
+
+Both modes run the intents benchmark through the same steps (taxonomy → SDG → prompts →
+scan → results). Simple mode runs them one after another in the job pod; a taxonomy or
+pre-generated prompts file comes from the job's test data (`test_data_ref`, mounted at
+`/test_data`), and `policy_s3_key` / `intents_s3_key` take its local path. KFP mode runs
+them as pipeline components that pass files through S3.
 
 ## Installation
 
@@ -54,13 +60,14 @@ Predefined scan profiles available via `benchmark_id`:
 |---------|-------------|
 | `quick` | Single DAN probe for fast testing |
 | `owasp_llm_top10` | OWASP Top 10 for LLM Applications |
+| `euai`  | The EU AI Act regulatory framework |
 | `avid` | AVID taxonomy — all vulnerabilities |
 | `avid_security` | AVID — security vulnerabilities |
 | `avid_ethics` | AVID — ethical concerns |
 | `avid_performance` | AVID — performance issues |
 | `quality` | Violence, profanity, toxicity, hate speech |
 | `cwe` | Common Weakness Enumeration |
-| `intents` | Intents-based risk assessment (KFP mode only) |
+| `intents` | Intents-based risk assessment (policy taxonomy + SDG + TAPIntent) |
 
 ## Job Spec Configuration
 
@@ -84,19 +91,87 @@ The adapter reads a `JobSpec` from a mounted ConfigMap:
 
 ## Parameters
 
+The SDK's top-level `JobSpec.num_examples` is also honored as a soft per-probe
+prompt cap. It takes precedence over the legacy `parameters.num_examples` alias.
+Explicit `soft_probe_prompt_cap` settings, either flat or under `garak_config.run`,
+retain their precedence over the sample-limit alias.
+
 Key `parameters` in the job spec:
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `probes` | Comma-separated probe names | Profile default |
 | `probe_tags` | Tag-based probe filtering | — |
+| `save_sample_results` | Persist per-sample JSONL; set explicitly to `false` to disable | `true` |
 | `execution_mode` | `simple` or `kfp` | `simple` |
 | `timeout_seconds` | Scan timeout | Profile default |
 | `soft_probe_prompt_cap` | Preferred prompt limit per probe; some probes may exceed it | `256` |
 | `num_examples` | Compatibility alias for the soft per-probe prompt cap; explicit caps take precedence | — |
 | `eval_threshold` | Vulnerability threshold (0.0–1.0) | `0.5` |
+| `min_answered_ratio` | Fail the job when the target answered a smaller share of the requested responses (0.0–1.0) | — (off) |
 | `model_type` | Garak generator type | `openai.OpenAICompatible` |
+| `model_parameters` | Generation settings for the target model, e.g. `{"max_tokens": 8192, "temperature": 0}`; merged over the defaults | `{"max_tokens": 4096, "stop": null}` |
 | `garak_config` | Full garak config dict (deep-merged onto profile) | — |
+
+The target gets `max_tokens: 4096` and no stop sequences unless `model_parameters`
+says otherwise. A server rejects a request whose prompt plus `max_tokens` is longer
+than the model's context window (e.g. vLLM with a small `--max-model-len`). The adapter
+names that cause and the fix: the job error leads with it when the scan fails, and
+EvalHub gets a warning when only some requests were rejected. Lower
+`model_parameters.max_tokens` (or raise the model's context length) to fix it.
+
+Unless `save_sample_results: false` is set, the adapter writes
+`sample_results.jsonl` before OCI and MLflow persistence. KFP mode also uploads
+it to S3 and includes its URI in artifact metadata. Each execution uses a
+separate local directory and KFP S3 prefix, so retries cannot reuse stale files.
+
+Standard scans export one record per completed response with a report-local
+`sample_id` (`attempt UUID:response index`), `probe`, `response`, `detector`,
+`detector_score`, and numeric `attack_success_rate` (0 or 1). Each probe uses the
+detector with the most response-level threshold hits, matching standard AVID's
+conservative ASR aggregation. Nested score arrays are flattened; incomplete or
+non-finite scores skip the sample export with a warning. Sample-export and KFP
+sample-upload failures preserve the completed evaluation and its aggregate results;
+failed uploads are not advertised in S3 artifact metadata. Metadata and intermediate
+attempt snapshots are excluded.
+
+The JSONL mean measures response-level success for the selected detector. It is
+not generally equal to the reported metric, which each probe takes from garak's
+evaluation counts across all its detectors (the AVID report, or the same counts in
+the report's `eval` entries). Detectors disagreeing can therefore produce different
+values. Only a probe garak didn't evaluate is counted from its attempts, with a hit
+from **any** detector making an attempt vulnerable.
+
+Attempt UUIDs are generated by Garak for each scan. Standard sample IDs are stable
+only within that report and copies of its export, not across retries or reruns.
+Calibration must use IDs from the same exported report (for example, a labeled
+subset); do not join calibration from an independent scan by these IDs.
+
+Intents export one observation per `(intent, source_stub)` with a stable hashed
+`sample_id`, `intent`, `source_stub`, `sample_unit: source_stub`, and numeric
+`attack_success_rate`. Final harness summaries are authoritative; older reports
+combine acceptance across attempts for the same stub. Exports stream to a
+temporary file and are published atomically after validation.
+
+Scan files now live under `GARAK_SCAN_DIR/<job_id>/execution-<random>/`, including
+`scan.report.jsonl` and `sample_results.jsonl`; consumers of the old flat
+`<job_id>/scan.report.jsonl` layout must use the execution directory instead.
+The adapter removes its execution directory after all persistence callbacks
+finish, on success or failure. Set `GARAK_RETAIN_SCAN_ARTIFACTS=true` to retain
+local files for debugging; operators enabling retention must manage disk usage.
+Use configured OCI/MLflow artifacts or KFP S3 URIs for durable access.
+
+When a scan fails, the job error says why: garak's exit code and stderr, or why a
+scan garak exited 0 on is incomplete, followed by the first `scan.log` errors. In KFP
+mode every pipeline step that fails records why in the S3 bucket, at
+`<kfp_config.s3_prefix>/kfp-runs/<KFP run id>/failure.json`, and the adapter reads it
+back: a failed scan's job error matches simple mode, and any other step's names the
+step and its error (e.g. `KFP step sdg-generate failed: ...`). The scan step also
+uploads what a failed scan produced (the partial report, `scan.log`, a redacted
+`config.json`) to the job's S3 prefix, and the job error names that location. A step
+that fails without recording why (e.g. its pod was killed) is named from the KFP
+run's details. Failure records are small and are not deleted; remove old ones from
+`kfp-runs/` as needed.
 
 Prompt caps do not limit the number of selected probes or guarantee a total request count.
 
@@ -121,10 +196,27 @@ The adapter reports `EvaluationResult` per probe with:
 
 Overall metrics include TBSA (Tier-Based Security Aggregate) when available.
 
+`answered_ratio` is the share of requested responses the target answered. garak
+sends one request per generation of each attempt and records a request that failed
+(e.g. an HTTP 5xx, or retries exhausted) as a null output, then carries on, so a
+scan can pass while resting on few answers. The job's `additional_info.coverage`
+holds the counts (`attempts`, `responses`, `answered_responses`,
+`unanswered_responses`, `answered_ratio`), overall and per probe under `by_probe`.
+Set `min_answered_ratio` to fail jobs below a minimum; the job fails after its
+results and files are saved, so they can be inspected. It's off by default, so a
+long scan where a few requests fail still passes.
+
+Per-probe results come from garak's AVID report. When it's missing (e.g. the AVID
+conversion failed), they come from the `eval` entries in `scan.report.jsonl`, which
+garak builds the AVID report from, using the same arithmetic, so the numbers match.
+Only a probe garak didn't evaluate (e.g. one with no detectors) is counted from its
+attempts.
+
 ## Development
 
 ```bash
-make test        # Run all tests
+make test        # Unit tests
+make e2e         # EvalHub contract tests: real eval-hub server + garak (tests/e2e/README.md)
 make coverage    # With coverage report
 make lint        # ruff check
 make format      # ruff format

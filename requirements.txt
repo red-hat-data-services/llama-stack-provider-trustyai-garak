@@ -22,6 +22,7 @@ anyio==4.14.2
     #   -c constraints.txt
     #   httpx
     #   langsmith
+    #   litellm
     #   mcp
     #   openai
     #   sse-starlette
@@ -41,6 +42,7 @@ boto3==1.43.122
     #   -c constraints.txt
     #   llama-stack-provider-trustyai-garak (pyproject.toml)
     #   garak
+    #   litellm
 botocore==1.43.122
     # via
     #   -c constraints.txt
@@ -55,6 +57,7 @@ certifi==2026.10.19
     #   httpx
     #   kfp-server-api
     #   kubernetes
+    #   litellm
     #   requests
 cffi==2.1.0
     # via cryptography
@@ -131,6 +134,7 @@ filelock==4.2.4
     #   -c constraints.txt
     #   datasets
     #   huggingface-hub
+    #   litellm
     #   torch
 frozenlist==1.8.0
     # via
@@ -206,8 +210,12 @@ h11==0.16.0
     # via
     #   httpcore
     #   uvicorn
+h2==4.4.1
+    # via httpx
 hf-xet==1.6.0
     # via huggingface-hub
+hpack==4.2.0
+    # via h2
 httpcore==1.0.9
     # via httpx
 httplib2==0.32.1
@@ -236,8 +244,11 @@ huggingface-hub==1.33.0
     #   accelerate
     #   datasets
     #   garak
+    #   litellm
     #   tokenizers
     #   transformers
+hyperframe==6.1.0
+    # via h2
 idna==3.18
     # via
     #   anyio
@@ -320,8 +331,9 @@ langgraph-sdk==0.4.5
     #   langgraph
 langsmith==0.10.1
     # via langchain-core
-litellm==1.84.0
+litellm==1.113.0
     # via
+    #   -c constraints.txt
     #   garak
     #   sdg-hub
 llm==0.31.1
@@ -414,6 +426,7 @@ packaging==26.2
     #   huggingface-hub
     #   langchain-core
     #   langsmith
+    #   litellm
     #   mlflow-tracing
     #   replicate
     #   transformers
@@ -500,6 +513,7 @@ pydantic-core==2.46.4
 pydantic-settings==2.14.2
     # via
     #   eval-hub-sdk
+    #   litellm
     #   mcp
 pygments==2.20.0
     # via rich
@@ -540,6 +554,7 @@ pyyaml==6.0.3
     #   kfp
     #   kubernetes
     #   langchain-core
+    #   litellm
     #   llm
     #   transformers
 referencing==0.37.0
@@ -588,8 +603,10 @@ safetensors==0.8.0
     # via
     #   accelerate
     #   transformers
-sdg-hub==0.9.4
-    # via llama-stack-provider-trustyai-garak (pyproject.toml)
+sdg-hub==0.9.5
+    # via
+    #   -c constraints.txt
+    #   llama-stack-provider-trustyai-garak (pyproject.toml)
 sentencepiece==0.2.2
     # via garak
 setuptools==81.0.0
@@ -680,6 +697,7 @@ typing-extensions==4.16.0
     #   langchain-core
     #   langchain-protocol
     #   langsmith
+    #   litellm
     #   mcp
     #   openai
     #   opentelemetry-api

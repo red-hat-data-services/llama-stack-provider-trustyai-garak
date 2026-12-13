@@ -46,3 +46,8 @@ oauthlib>=4.0.0
 # cryptography - RHAI-48715 (CVE-2026-69247)
 # Fixed in: cryptography >= 50.0.0
 cryptography>=50.0.0
+
+# RHAI-150581 - CVE-2026-145673 (litellm /utils/transform_request arbitrary file read)
+# Fixed in: litellm >= 1.88.6; requires sdg-hub >= 0.9.5 (drops litellm<1.85.0 pin)
+sdg-hub>=0.9.5
+litellm>=1.113.0

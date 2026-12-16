@@ -23,7 +23,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Sync main into stable
-        uses: ruivieira/basic-ops-tasks@cdb560bd992944ab5ab656d6e8dbc0aa85bbb211 # v1.0.0
+        uses: ruivieira/basic-ops-tasks@d70fa5001c07f794ea2ddb8fe13b9a69cf0db05d # v1.1.0
         with:
           mode: branch
           source-branch: main

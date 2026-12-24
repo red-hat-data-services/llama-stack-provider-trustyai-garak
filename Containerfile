@@ -1,4 +1,4 @@
-FROM registry.access.redhat.com/ubi9/python-312:latest@sha256:2555bda33c1cc13eeaa909bb4433909dd28d4ea6b9011775ac93a1c4784c0c4c
+FROM registry.access.redhat.com/ubi9/python-312:latest@sha256:808aa8b97c56ff055beafc58f3bb37557ec422f97dcb78740434c04586d829a7
 WORKDIR /opt/app-root
 
 # Switch to root only for installing packages

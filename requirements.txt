@@ -633,7 +633,7 @@ sqlite-utils==4.2.1
     # via llm
 sse-starlette==3.4.11
     # via mcp
-starlette==1.6.0
+starlette==1.11.2
     # via
     #   mcp
     #   sse-starlette

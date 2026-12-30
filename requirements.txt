@@ -215,7 +215,7 @@ hf-xet==1.6.0
     # via huggingface-hub
 httpcore==1.0.9
     # via httpx
-httpcore2==2.12.0
+httpcore2==2.17.0
     # via httpx2
 httplib2==0.32.0
     # via
@@ -239,7 +239,7 @@ httpx==0.28.1
     #   sdg-hub
 httpx-sse==0.4.3
     # via mcp
-httpx2==2.12.0
+httpx2==2.17.0
     # via langsmith
 huggingface-hub==1.31.0
     # via
